@@ -1,20 +1,31 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PublicKey } from "@solana/web3.js";
 
 import {
+  ADDRESS_LOOKUP_TABLE_PROGRAM,
   EXPECTED_AUTHORITY,
   EXPECTED_PROGRAM_DATA,
+  HOLDBACK_LOCK_TABLE,
+  HOLDBACK_SETUP_TABLE,
   LayoutError,
   MAINNET_GENESIS,
   ORIGINAL_ELF_LENGTH,
   ORIGINAL_SLOT,
   PROGRAM_ID,
+  RELEASE_ELF_LENGTH,
+  RELEASE_ELF_SHA256,
+  RELEASE_SLOT,
   UPGRADEABLE_LOADER,
   assessDeployment,
+  assessLookupTable,
   derivedProgramDataAddress,
+  executableSha256,
+  parseLookupTable,
   parseProgramData,
   parseUpgradeableProgram,
+  type LookupTableSpec,
 } from "./verify-program.ts";
 
 function programAccount(programData: PublicKey) {
@@ -140,6 +151,119 @@ test("an invalid program-data layout fails verification", () => {
   assert.equal(result.verified, false);
   assert.equal(result.checks.find((check) => check.name === "program data layout")?.ok, false);
   assert.equal(result.historical.every((notice) => notice.status === "unavailable"), true);
+});
+
+test("the recorded release is the 1dfcb105 executable of 606,376 bytes at slot 479,629,036", () => {
+  assert.equal(RELEASE_ELF_SHA256, "1dfcb105d8ed1c6da1205c5515adaa6f9d1c94a23d6abe7ab8e8dbbdb809162b");
+  assert.equal(RELEASE_ELF_LENGTH, 606376);
+  assert.equal(RELEASE_SLOT, 479629036n);
+});
+
+test("the executable hash covers the release length and requires zeros after it", () => {
+  const data = programDataAccount(1n, EXPECTED_AUTHORITY, 12);
+  data.set([1, 2, 3, 4], 45 + 4);
+  const expected = createHash("sha256").update(data.subarray(45, 45 + 8)).digest("hex");
+  assert.equal(executableSha256(data, 45, 8), expected);
+  assert.equal(executableSha256(data, 45, 6), null, "a non-zero byte after the executable");
+  assert.equal(executableSha256(data, 45, 13), null, "an account shorter than the executable");
+});
+
+test("a different executable at the release slot stays verified and is marked for review", () => {
+  const result = currentReading(RELEASE_SLOT, RELEASE_ELF_LENGTH);
+  assert.equal(result.verified, true);
+  const notice = (name: string) => result.historical.find((entry) => entry.name === name);
+  assert.equal(notice("recorded release slot")?.status, "match");
+  assert.equal(notice("recorded release elf length")?.status, "match");
+  assert.equal(notice("recorded release elf sha-256")?.status, "review");
+  assert.match(notice("recorded release elf sha-256")?.detail ?? "", /not proof of compromise/);
+  assert.equal(notice("original deployment slot")?.status, "review");
+});
+
+test("an executable shorter than the release cannot be hashed and is marked for review", () => {
+  const result = currentReading(RELEASE_SLOT, 8);
+  const hash = result.historical.find((entry) => entry.name === "recorded release elf sha-256");
+  assert.equal(hash?.status, "review");
+  assert.match(hash?.detail ?? "", /does not hold a 606376-byte executable/);
+});
+
+function lookupTableAccount(addresses: string[], options: { authority?: PublicKey; deactivationSlot?: bigint } = {}) {
+  const data = new Uint8Array(56 + 32 * addresses.length);
+  const view = new DataView(data.buffer);
+  view.setUint32(0, 1, true);
+  view.setBigUint64(4, options.deactivationSlot ?? 0xffff_ffff_ffff_ffffn, true);
+  view.setBigUint64(12, 123n, true);
+  if (options.authority) {
+    data[21] = 1;
+    data.set(options.authority.toBytes(), 22);
+  }
+  addresses.forEach((address, index) => data.set(new PublicKey(address).toBytes(), 56 + 32 * index));
+  return { executable: false, owner: ADDRESS_LOOKUP_TABLE_PROGRAM, data };
+}
+
+test("the documented setup table holds 14 distinct addresses and the lock table 7", () => {
+  assert.equal(HOLDBACK_SETUP_TABLE.addresses.length, 14);
+  assert.equal(new Set(HOLDBACK_SETUP_TABLE.addresses).size, 14);
+  assert.equal(HOLDBACK_SETUP_TABLE.address.toBase58(), "FcnqkqpxKq8AHjSRLwcDzvtLsHjhZWaSCqcz6YGeasXT");
+  assert.equal(HOLDBACK_LOCK_TABLE.addresses.length, 7);
+  assert.equal(new Set(HOLDBACK_LOCK_TABLE.addresses).size, 7);
+  for (const address of [...HOLDBACK_SETUP_TABLE.addresses, ...HOLDBACK_LOCK_TABLE.addresses]) {
+    assert.equal(new PublicKey(address).toBase58(), address);
+  }
+});
+
+test("a lookup table parses its authority, deactivation slot, and addresses", () => {
+  const frozen = parseLookupTable(lookupTableAccount(HOLDBACK_LOCK_TABLE.addresses).data);
+  assert.equal(frozen.authority, null);
+  assert.equal(frozen.deactivationSlot, 0xffff_ffff_ffff_ffffn);
+  assert.deepEqual(frozen.addresses.map((address) => address.toBase58()), HOLDBACK_LOCK_TABLE.addresses);
+  const open = parseLookupTable(lookupTableAccount([], { authority: EXPECTED_AUTHORITY }).data);
+  assert.equal(open.authority?.toBase58(), EXPECTED_AUTHORITY.toBase58());
+  assert.throws(() => parseLookupTable(new Uint8Array(40)), LayoutError);
+  assert.throws(() => parseLookupTable(new Uint8Array(56 + 16)), LayoutError);
+});
+
+test("a frozen, active table with the documented addresses passes", () => {
+  const checks = assessLookupTable(HOLDBACK_SETUP_TABLE, lookupTableAccount(HOLDBACK_SETUP_TABLE.addresses));
+  assert.equal(checks.length, 3);
+  assert.equal(checks.every((check) => check.ok), true);
+  assert.match(checks[2].detail, /14 addresses in the documented order/);
+});
+
+test("a table with an authority, a deactivation, a reordered or extra entry, or another owner fails", () => {
+  const spec: LookupTableSpec = HOLDBACK_SETUP_TABLE;
+  const failed = (account: Parameters<typeof assessLookupTable>[1]) =>
+    assessLookupTable(spec, account).filter((check) => !check.ok).map((check) => check.name);
+
+  assert.deepEqual(failed(lookupTableAccount(spec.addresses, { authority: EXPECTED_AUTHORITY })), [`${spec.name} frozen`]);
+  assert.deepEqual(failed(lookupTableAccount(spec.addresses, { deactivationSlot: 5n })), [`${spec.name} active`]);
+
+  const swapped = [...spec.addresses];
+  [swapped[6], swapped[9]] = [swapped[9], swapped[6]];
+  const reordered = assessLookupTable(spec, lookupTableAccount(swapped));
+  assert.match(reordered.find((check) => !check.ok)?.detail ?? "", /entry 6 is pAMMBay/);
+
+  assert.deepEqual(failed(lookupTableAccount([...spec.addresses, EXPECTED_AUTHORITY.toBase58()])), [`${spec.name} addresses`]);
+  assert.deepEqual(failed({ ...lookupTableAccount(spec.addresses), owner: UPGRADEABLE_LOADER }), [`${spec.name} owner`]);
+  assert.deepEqual(failed(null), [spec.name]);
+});
+
+test("a failing lookup table fails verification", () => {
+  const program = snapshot(programAccount(EXPECTED_PROGRAM_DATA));
+  const programData = snapshot(programDataAccount(ORIGINAL_SLOT, EXPECTED_AUTHORITY, 4), UPGRADEABLE_LOADER, false);
+  const passing = assessDeployment({
+    genesis: MAINNET_GENESIS,
+    program,
+    programData,
+    lookupTables: [{ spec: HOLDBACK_SETUP_TABLE, account: lookupTableAccount(HOLDBACK_SETUP_TABLE.addresses) }],
+  });
+  assert.equal(passing.verified, true);
+  const failing = assessDeployment({
+    genesis: MAINNET_GENESIS,
+    program,
+    programData,
+    lookupTables: [{ spec: HOLDBACK_SETUP_TABLE, account: lookupTableAccount(HOLDBACK_SETUP_TABLE.addresses, { authority: EXPECTED_AUTHORITY }) }],
+  });
+  assert.equal(failing.verified, false);
 });
 
 test("the wrong network fails even when the authority and slot match", () => {

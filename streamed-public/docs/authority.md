@@ -17,6 +17,12 @@ authority, or assign it to another address. A replacement can change how the
 program behaves for accounts that already exist. The program is not immutable
 while an upgrade authority is set.
 
+This authority has used that power. It upgraded the program on 2026-11-22,
+2026-11-28, and 2026-12-10. Before each upgrade the program data account was
+extended to fit the larger program. An extension adds space and does not
+change the code. Each transaction is listed in
+[deployments.md](deployments.md#upgrade-history).
+
 ## What to check
 
 `npm run verify` reads the program-data account and prints the authority it

@@ -30,6 +30,8 @@ infrastructure. Those are not published here.
 ## What this package does not claim
 
 The deployed program is upgradeable. It has not been represented here as
-audited, immutable, or risk-free. Reading public program metadata does not
-audit the program and does not prove reward behaviour. Mainnet end-to-end
-financial functionality has not been fully verified.
+audited, immutable, or risk-free. Reading public program metadata, or matching
+the executable hash, does not audit the program and does not prove reward
+behaviour. Some Holdback functions have completed on mainnet and others have
+not yet been verified there. The list is in
+[docs/holdback.md](docs/holdback.md#mainnet-status).
